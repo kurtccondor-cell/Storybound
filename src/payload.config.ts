@@ -21,7 +21,7 @@ const dirname = path.dirname(filename)
 
 // Figma Make injects its own backend (database, secret, storage). Outside Make
 // (e.g. running locally in VS Code) buildFigmaConfig() cannot resolve an
-// environment ID, so we fall back to a plain Payload config backed by SQLite.
+// environment ID, so we fall back to a plain Payload config backed by SQLite (or Postgres when DATABASE_URL is a postgres:// URL).
 const isFigma = process.env.FIGMA === '1' || Boolean(process.env.FIGMA_EID)
 
 const baseConfig: Config = {
@@ -121,16 +121,64 @@ async function getConfig() {
     )
   }
 
-  // Loaded lazily so Figma Make never needs this package.
-  const { sqliteAdapter } = await import('@payloadcms/db-sqlite')
+  // Database: a postgres:// DATABASE_URL (e.g. Supabase) uses Postgres, anything else uses local SQLite.
+  // Adapters are loaded lazily so Figma Make never needs these packages.
+  const databaseURL = process.env.DATABASE_URL || 'file:./storybound.db'
+  const usePostgres = /^postgres(ql)?:\/\//i.test(databaseURL)
+
+  let db: Config['db']
+  if (usePostgres) {
+    const { postgresAdapter } = await import('@payloadcms/db-postgres')
+    const isLocalHost = /@(localhost|127\.0\.0\.1)/i.test(databaseURL)
+    db = postgresAdapter({
+      pool: {
+        connectionString: databaseURL,
+        max: Number(process.env.DATABASE_POOL_MAX || 5),
+        // Supabase's pooler uses its own certificate chain.
+        ssl: isLocalHost ? undefined : { rejectUnauthorized: false },
+      },
+    })
+  } else {
+    const { sqliteAdapter } = await import('@payloadcms/db-sqlite')
+    db = sqliteAdapter({ client: { url: databaseURL } })
+  }
+
+  // Media: when the S3_* variables are set (Supabase Storage is S3-compatible), uploads go to
+  // that bucket. Otherwise they stay on local disk, which only works on your own computer.
+  // Payload 4 registers storage adapters under the top-level `storage` key, not `plugins`.
+  const storage: NonNullable<Config['storage']> = []
+  const s3Ready = [
+    'S3_BUCKET',
+    'S3_ENDPOINT',
+    'S3_REGION',
+    'S3_ACCESS_KEY_ID',
+    'S3_SECRET_ACCESS_KEY',
+  ].every((key) => Boolean(process.env[key]))
+  if (s3Ready) {
+    const { s3Storage } = await import('@payloadcms/storage-s3')
+    storage.push(
+      s3Storage({
+        collections: { media: true },
+        bucket: process.env.S3_BUCKET as string,
+        config: {
+          endpoint: process.env.S3_ENDPOINT,
+          region: process.env.S3_REGION,
+          forcePathStyle: true,
+          credentials: {
+            accessKeyId: process.env.S3_ACCESS_KEY_ID as string,
+            secretAccessKey: process.env.S3_SECRET_ACCESS_KEY as string,
+          },
+        },
+      }),
+    )
+  }
 
   return buildConfig({
     ...baseConfig,
     secret,
     editor: lexicalEditor(),
-    db: sqliteAdapter({
-      client: { url: process.env.DATABASE_URL || 'file:./storybound.db' },
-    }),
+    ...(storage.length ? { storage } : {}),
+    db,
   })
 }
 
